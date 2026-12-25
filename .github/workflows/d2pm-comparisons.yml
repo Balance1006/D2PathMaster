@@ -1,0 +1,351 @@
+# Save as .github/workflows/d2pm-comparisons.yml in Balance1006/D2PathMaster.
+name: D2 Path Master comparisons
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/d2pm-comparisons.yml']
+  release:
+    types: [published, edited, released, deleted, unpublished]
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild every public archive (adds downloads)'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: d2pm-comparisons
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  catalog:
+    if: github.repository == 'Balance1006/D2PathMaster'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Read the current catalog on main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          sparse-checkout: comparisons
+          sparse-checkout-cone-mode: false
+
+      - name: Check the archive reader
+        run: |
+          if ! python3 -c 'import ctypes; ctypes.CDLL("libarchive.so.13")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libarchive-tools
+          fi
+
+      - name: Index all stable releases and reuse unchanged entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.force }}
+        shell: python3 {0}
+        run: |
+          """Build a deterministic D2 Path Master comparison catalog from public release assets."""
+          import argparse
+          import base64
+          import ctypes as c
+          import gzip
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import tempfile
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import unquote, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+
+          REPO = "Balance1006/D2PathMaster"
+          NAME = re.compile(
+              r"D2[ ._-]*Path[ ._-]*Master[ ._-]*v?(\d{1,9}\.\d{1,9}\.\d{1,9})"
+              r"(?:[ ._-]*\(?(?:revision|rev|r)[ ._-]*(\d{1,18})\)?)?\.(7z|zip)", re.I | re.ASCII)
+          MARKER = "data/hd/shaders/d2pathmaster.txt"
+          RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])", re.I)
+          MIB = 1 << 20
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise ValueError(reason)
+
+
+          class Redirects(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  u = urlsplit(newurl)
+                  require(u.scheme == "https" and u.netloc in {
+                      "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                      "github-releases.githubusercontent.com"}, "Unexpected download host")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+          def fetch(url, limit):
+              req = Request(url, headers={"User-Agent": "D2PathMaster-Catalog/1", "Cache-Control": "no-cache"})
+              if url.startswith(f"https://api.github.com/repos/{REPO}/") and os.getenv("GH_TOKEN"):
+                  req.add_unredirected_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
+              for attempt in range(3):
+                  try:
+                      with build_opener(Redirects()).open(req, timeout=60) as response:
+                          data = response.read(limit + 1)
+                          require(response.status == 200 and len(data) <= limit, "Unexpected GitHub response")
+                          return data, 'rel="next"' in response.headers.get("Link", "")
+                  except (URLError, TimeoutError, ConnectionError) as error:
+                      if attempt == 2 or (isinstance(error, HTTPError) and error.code < 500 and error.code != 429):
+                          raise
+                      time.sleep(2 ** (attempt + 1))
+
+
+          def all_releases():
+              for page in range(1, 101):
+                  data, more = fetch(f"https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}", 16*MIB)
+                  items = json.loads(data)
+                  require(isinstance(items, list), "Invalid release list")
+                  yield from items
+                  if not more:
+                      return
+              raise ValueError("Incomplete release list")
+
+
+          def mod_assets(releases):
+              for release in releases:
+                  if release.get("draft") is not False or release.get("prerelease") is not False:
+                      continue
+                  tag = release["tag_name"]
+                  require(0 < len(tag) <= 250 and "\\" not in tag and
+                          not set(tag.split("/")).intersection({"", ".", ".."}), "Invalid tag")
+                  for asset in release["assets"]:
+                      name = asset["name"]
+                      if asset.get("state") != "uploaded" or len(name) > 210 or not NAME.fullmatch(name):
+                          continue
+                      u = urlsplit(asset["browser_download_url"])
+                      require(u.scheme == "https" and u.netloc == "github.com" and not u.query and not u.fragment
+                              and unquote(u.path) == f"/{REPO}/releases/download/{tag}/{name}", "Invalid asset URL")
+                      require(type(asset["id"]) is int and 0 < asset["id"] < 2**63 and
+                              type(asset["size"]) is int and 0 < asset["size"] <= 512*MIB, "Invalid asset metadata")
+                      require(re.fullmatch("sha256:[A-Fa-f0-9]{64}", asset.get("digest") or ""), "Missing SHA-256")
+                      yield asset
+
+
+          def text(raw):
+              encoding = ("utf-32" if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")) else
+                          "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+              return raw.decode(encoding, errors="replace")
+
+
+          def get_version(marker, name):
+              version, revision, _ = NAME.fullmatch(name).groups()
+              if marker is None:
+                  require(not revision, "The archive specifies a revision but has no marker: " + name)
+                  return "v" + version, None
+              lines = [s for s in text(marker).splitlines() if s.strip()]
+              header = lines[0] if lines else ""
+              tokens = list(re.finditer(r"(?<![a-z0-9.])v?([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})"
+                                        r"(?:\.([0-9]+))?(?![0-9.+])", header, re.I))
+              require(len(tokens) == 1 and tokens[0][1] == version, "Marker does not match " + name)
+              tail = header[tokens[0].end():]
+              label = r"(?:rev(?:ision)?|리비[전젼]|r)(?![a-z])"
+              if len(lines) > 1 and re.match(r"^\s*(?://|#)?\s*" + label + r"(?=$|[0-9\s.:=#])", lines[1], re.I):
+                  tail += " " + lines[1]
+              labels = list(re.finditer(r"(?<![a-z0-9])" + label, tail, re.I))
+              if re.match(r"[a-zA-Z-]", tail):
+                  require(labels and labels[0].start() <= 1, "Invalid version suffix")
+              digits = tokens[0][2]
+              if labels:
+                  m = re.match(r"\s*\.?\s*[:=#]?\s*([0-9]+)(?![a-z0-9.+-])", tail[labels[0].end():], re.I)
+                  require(len(labels) == 1 and not digits and m, "Invalid revision")
+                  digits = m[1]
+              rev = int(digits) if digits else None
+              require((rev is None or rev < 2**64) and (not revision or int(revision) == rev), "Revision mismatch")
+              return "v" + version, rev
+
+
+          def path_parts(path, directory):
+              path = path.replace("\\", "/")
+              parts = (path.removesuffix("/") if directory else path).split("/")
+              require(len(path) <= 1024 and len(parts) <= 64, "Path too long")
+              for p in parts:
+                  require(0 < len(p) <= 255 and not p.endswith((" ", ".")) and
+                          not re.search(r'[\x00-\x1f<>:"|?*]', p) and
+                          not RESERVED.fullmatch(p.split(".")[0].rstrip()), "Unsafe archive member name")
+              return parts
+
+
+          def inspect_archive(data):
+              # Stream in archive order even for solid 7z files. Never pass a member name to the filesystem.
+              dll = str(Path(os.environ["SystemRoot"]) / "System32/archiveint.dll") if os.name == "nt" else "libarchive.so.13"
+              lib = c.CDLL(dll)
+              ptr = c.c_void_p
+
+              def api(name, result=c.c_int, *args):
+                  fn = getattr(lib, "archive_" + name)
+                  fn.argtypes, fn.restype = list(args), result
+                  return fn
+
+              reader = api("read_new", ptr)()
+              require(reader, "Cannot create archive reader")
+              try:
+                  fmt = "7zip" if data.startswith(b"7z\xbc\xaf\x27\x1c") else "zip"
+                  require(fmt == "7zip" or data.startswith(b"PK\x03\x04"), "Unexpected archive signature")
+                  require(api("read_support_format_" + fmt, c.c_int, ptr)(reader) == 0, "Unsupported format")
+                  require(api("read_open_memory", c.c_int, ptr, ptr, c.c_size_t)(reader, data, len(data)) == 0,
+                          "Cannot open archive")
+                  next_entry = api("read_next_header", c.c_int, ptr, c.POINTER(ptr))
+                  read = api("read_data", c.c_ssize_t, ptr, ptr, c.c_size_t)
+                  entry, buf = ptr(), c.create_string_buffer(256 * 1024)
+                  wrapped, marker, metadata = None, None, None
+                  files, seen = {}, set()
+                  total = data_size = 0
+                  while True:
+                      status = next_entry(reader, c.byref(entry))
+                      if status == 1:  # ARCHIVE_EOF
+                          break
+                      require(status == 0 and len(seen) < 50000, "Bad header or too many members")
+                      kind = api("entry_filetype", c.c_uint, ptr)(entry)
+                      require(kind in (stat.S_IFREG, stat.S_IFDIR) and not api("entry_hardlink", ptr, ptr)(entry)
+                              and not api("entry_symlink", ptr, ptr)(entry)
+                              and not api("entry_is_encrypted", c.c_int, ptr)(entry), "Link, encrypted or special member")
+                      directory = kind == stat.S_IFDIR
+                      size = api("entry_size", c.c_int64, ptr)(entry)
+                      total += size
+                      require(0 <= size <= 768*MIB and total <= 2048*MIB and (not directory or not size), "Archive too large")
+                      raw = api("entry_pathname_utf8", c.c_char_p, ptr)(entry)
+                      require(raw, "No UTF-8 name")
+                      parts = path_parts(raw.decode("utf-8"), directory)
+                      key = "/".join(parts).casefold()
+                      require(key not in seen, "Duplicate archive member")
+                      seen.add(key)
+                      outer = parts[0].lower() == "d2pathmaster"
+                      require(wrapped is None or wrapped == outer, "Multiple archive roots")
+                      wrapped = outer
+                      if outer:
+                          parts.pop(0)
+                      if not parts and directory:
+                          continue
+                      require(parts and parts.pop(0).lower() == "d2pathmaster.mpq", "Invalid archive root")
+                      if not parts and directory:
+                          continue
+                      path = "/".join(parts)
+                      key = path.lower()
+                      if directory:
+                          require(parts[0].lower() == "data", "Invalid directory")
+                          continue
+                      require(key == "modinfo.json" or key.startswith("data/"), "Unexpected mod file")
+                      capture = key in ("modinfo.json", MARKER)
+                      require(not capture or size <= 65536, "Oversized metadata")
+                      sha, raw, count = hashlib.sha256(), bytearray(), 0
+                      while True:
+                          n = read(reader, buf, len(buf))
+                          if not n:
+                              break
+                          require(n > 0 and count + n <= size, "Corrupt or oversized file")
+                          block = memoryview(buf)[:n]
+                          sha.update(block)
+                          if capture:
+                              raw.extend(block.cast("B"))
+                          count += n
+                      require(count == size, "Incomplete archive member")
+                      files[path] = sha.hexdigest().upper()
+                      if key == "modinfo.json":
+                          metadata = json.loads(text(raw))
+                      else:
+                          data_size += size
+                          if key == MARKER:
+                              marker = bytes(raw)
+                  require(data_size and isinstance(metadata, dict) and metadata.get("name") == "D2PathMaster",
+                          "No mod data or invalid modinfo.json")
+                  return marker, files
+              finally:
+                  api("read_free", c.c_int, ptr)(reader)
+
+
+          def build(asset, archives):
+              name, size, asset_id = asset["name"], asset["size"], asset["id"]
+              if archives:
+                  path = archives / (str(asset_id) + Path(name).suffix.lower())
+                  require(path.stat().st_size == size, "Wrong archive size for " + name)
+                  data = path.read_bytes()
+              else:
+                  data, _ = fetch(asset["browser_download_url"], size)
+              sha = hashlib.sha256(data).hexdigest()
+              require(len(data) == size and sha == asset["digest"][7:].lower(), "Size or SHA-256 mismatch for " + name)
+              marker, files = inspect_archive(data)
+              version, revision = get_version(marker, name)
+              return dict(id=asset_id, name=name, size=size, sha256=sha.upper(), version=version, revision=revision,
+                          marker=base64.b64encode(marker).decode("ascii") if marker is not None else None, files=files)
+
+
+          def main():
+              cli = argparse.ArgumentParser(description=__doc__)
+              cli.add_argument("--output", type=Path, default=Path("comparisons/catalog.json.gz"))
+              cli.add_argument("--archives", type=Path, help="Local directory containing <asset-id>.7z or .zip")
+              cli.add_argument("--releases", type=Path, help="Local JSON with the GitHub releases array")
+              cli.add_argument("--force", action="store_true", help="Rebuild unchanged entries too")
+              args = cli.parse_args()
+              out = args.output
+              releases = json.loads(args.releases.read_text("utf-8-sig")) if args.releases else all_releases()
+              assets = {a["id"]: a for a in mod_assets(releases)}
+              require(0 < len(assets) <= 2048, "Missing or excessive public mod archives")
+              previous = {}
+              if not args.force and out.is_file():
+                  require(out.stat().st_size <= 8*MIB, "Invalid saved catalog size")
+                  with gzip.open(out, "rb") as stream:
+                      source = stream.read(32*MIB + 1)
+                      require(len(source) <= 32*MIB, "Saved catalog too large")
+                      saved = json.loads(source)
+                  if saved.get("schema") == 1:
+                      previous = {r["id"]: r for r in saved["releases"]}
+              rows = []
+              for number, asset in sorted(assets.items()):
+                  old = previous.get(number)
+                  if old and old["name"] == asset["name"] and old["size"] == asset["size"] and (
+                          old["sha256"] == asset["digest"][7:].upper()):
+                      row = old
+                  else:
+                      row = build(asset, args.archives)
+                  print("Reused" if row is old else "Indexed", row["name"], row["revision"], len(row["files"]), flush=True)
+                  rows.append(row)
+              payload = json.dumps({"schema": 1, "releases": rows}, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":")).encode()
+              require(len(payload) <= 32*MIB and sum(len(r["files"]) for r in rows) <= 200000, "Catalog too large")
+              if previous and json.loads(payload) == saved:
+                  return
+              compressed = gzip.compress(payload, compresslevel=9, mtime=0)
+              require(len(compressed) <= 8*MIB, "Compressed catalog too large")
+              out.parent.mkdir(parents=True, exist_ok=True)
+              if out.exists() and out.read_bytes() == compressed:
+                  return
+              with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as temp:
+                  temp.write(compressed)
+              os.replace(temp.name, out)
+
+
+          if __name__ == "__main__":
+              import sys
+              if os.environ.get("REBUILD") == "true":
+                  sys.argv.append("--force")
+              main()
+
+      - name: Commit only a changed catalog
+        shell: bash
+        run: |
+          git add -- comparisons/catalog.json.gz
+          if git diff --cached --quiet; then
+            echo "Catalog is already current."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Refresh D2 Path Master comparison data'
+          git push origin HEAD:main
