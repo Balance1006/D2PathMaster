@@ -66,6 +66,51 @@ p { margin: 0; }
 section { padding: 30px var(--pad) 26px; }
 h2 { font-size: clamp(20px, 4vw, 24px); letter-spacing: -.03em; margin: 0 0 6px; }
 #hint { font-size: 15px; color: #50656b; line-height: 1.65; word-break: keep-all; overflow-wrap: anywhere; }
+#editions {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+#editions a {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border: 1px solid #c7ded9;
+  background: #f6faf9;
+  border-radius: 13px;
+  padding: 14px 16px;
+  color: #103b39;
+}
+#editions a:hover, #editions a:focus-visible { background: #edf8f5; border-color: #13776a; }
+#editions a:focus-visible { outline: 3px solid #be721e; outline-offset: 2px; }
+#editions strong { font-size: 18px; line-height: 1.25; }
+#editions .version {
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #dbf0ea;
+  color: #106153;
+  font-size: 12px;
+  font-weight: 600;
+  vertical-align: 2px;
+}
+#editions .description { display: block; color: #45635f; font-size: 14px; margin-top: 3px; word-break: keep-all; }
+#editions .size { margin-left: auto; white-space: nowrap; color: #546e6b; font-size: 13px; }
+#editions svg {
+  width: 40px;
+  height: 40px;
+  padding: 9px;
+  border-radius: 50%;
+  background: #076959;
+  color: white;
+}
+#editions a:hover svg { background: #045448; }
+@media (max-width: 460px) {
+  #editions a { padding: 12px; gap: 8px; }
+  #editions .size { display: none; }
+  #editions .description { font-size: 13px; }
+  #editions svg { margin-left: auto; width: 34px; height: 34px; padding: 7px; }
+}
 #file {
   display: flex;
   align-items: center;
