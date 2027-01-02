@@ -72,7 +72,7 @@ jobs:
           NAME = re.compile(
               r"D2[ ._-]*Path[ ._-]*Master[ ._-]*(?:(?P<edition>lite|arrow|standard|decal|full)[ ._-]+)?"
               r"v?(?P<version>\d{1,9}\.\d{1,9}\.\d{1,9})"
-              r"(?:[ ._-]*\(?(?:revision|rev|r)[ ._-]*(?P<revision>\d{1,18})\)?)?\.(7z|zip)", re.I | re.ASCII)
+              r"(?:[ ._-]*\(?(?:revision|rev|r)[ ._-]*(?P<revision>\d{1,18})\)?)?(?:-(?P<suffix>lite|standard|full))?\.(7z|zip)", re.I | re.ASCII)
           EDITIONS = {"arrow": "Lite", "lite": "Lite", "decal": "Standard", "standard": "Standard", "full": "Full"}
           EDITION_LINE = re.compile(r"\s*//\s*Edition\s*=\s*([a-z]+)\s*", re.I | re.ASCII)
           MARKER = "data/hd/shaders/d2pathmaster.txt"
@@ -87,6 +87,10 @@ jobs:
 
           def edition_for(match):
               """Keep schema 1. Filename + exact marker bytes carry the installer's identity."""
+              if match["suffix"]:
+                  if match["edition"] or match["revision"]:
+                      return None
+                  return EDITIONS[match["suffix"].lower()]
               if match["edition"]:
                   return EDITIONS[match["edition"].lower()] if match["revision"] else None
               version = tuple(map(int, match["version"].split(".")))
@@ -146,7 +150,7 @@ jobs:
                       if not match:
                           continue
                       if not edition_for(match):
-                          print("Skipping archive without an explicit edition or revision:", name, flush=True)
+                          print("Skipping ambiguous archive name:", name, flush=True)
                           continue
                       u = urlsplit(asset["browser_download_url"])
                       require(u.scheme == "https" and u.netloc == "github.com" and not u.query and not u.fragment
@@ -165,14 +169,14 @@ jobs:
 
           def get_version(marker, name):
               match = NAME.fullmatch(name)
-              require(match and edition_for(match), "Invalid archive name or missing edition/revision: " + name)
+              require(match and edition_for(match), "Invalid archive name or edition: " + name)
               version, revision = match["version"], match["revision"]
               if marker is None:
-                  require(not revision, "The archive specifies a revision but has no marker: " + name)
+                  require(not (match["suffix"] or revision), "Missing d2pathmaster.txt: " + name)
                   return "v" + version, None
               lines = [s for s in text(marker).splitlines() if s.strip()]
               edition_lines = [i for i, s in enumerate(lines) if re.match(r"\s*(?://|#)?\s*Edition\b", s, re.I)]
-              if match["edition"] or edition_lines:
+              if match["suffix"] or match["edition"] or edition_lines:
                   require(edition_lines == [1], "Expected // Edition = Lite, Standard or Full on line 2: " + name)
                   declared = EDITION_LINE.fullmatch(lines[1])
                   require(declared and EDITIONS.get(declared[1].lower()) == edition_for(match),
