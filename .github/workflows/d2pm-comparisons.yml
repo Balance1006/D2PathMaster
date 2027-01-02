@@ -4,7 +4,7 @@ name: D2 Path Master comparisons
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/d2pm-comparisons.yml', 'comparisons/json-baseline.json.gz']
+    paths: ['.github/workflows/d2pm-comparisons.yml']
   release:
     types: [published, edited, released, deleted, unpublished]
   schedule:
@@ -44,7 +44,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends libarchive-tools
           fi
 
-      - name: Index all stable releases and reuse unchanged entries
+      - name: Index all editions and reuse unchanged releases
         env:
           GH_TOKEN: ${{ github.token }}
           REBUILD: ${{ inputs.force }}
@@ -67,254 +67,14 @@ jobs:
           from urllib.parse import unquote, urlsplit
           from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-          """Generate JSON merge hints. Only the developer's offline tool opens game data.
-
-          The public baseline contains structural keys, selectors and digests, never
-          stock file payloads. The installer reads only json-patches.json.gz. Its paths
-          point into the already verified incoming file, never to a filesystem location.
-          """
-          import gzip
-          import hashlib
-          import json
-          import os
-          import re
-          import tempfile
-          from collections import Counter, defaultdict, deque
-          from pathlib import Path
-
-
-          JSON_LIMIT = 32 << 20
-          PATCH_LIMIT = 8 << 20
-          BASELINE_LIMIT = 24 << 20
-
-
-          def _parse_jsonc(raw):
-              # Strip full comment lines first because this is the common case on very
-              # large presets. For inline comments or trailing commas protect strings.
-              source = re.sub(r"(?m)^[ \t]*//[^\r\n]*", "", raw.decode("utf-8-sig"))
-
-              def number(s):
-                  value = float(s)
-                  return int(value) if value.is_integer() else value
-
-              try:
-                  return json.loads(source, parse_float=number)
-              except json.JSONDecodeError:
-                  quoted = r'("(?:[^"\\]++|\\.)*")'
-                  source = re.sub(quoted + r"|//[^\r\n]*|/\*.*?\*/", lambda m: m[1] or "", source, flags=re.S)
-                  source = re.sub(quoted + r"|,\s*(?=[}\]])", lambda m: m[1] or "", source)
-                  return json.loads(source, parse_float=number)
-
-
-          def _serialize(value):
-              return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-                                sort_keys=True).encode("utf-8")
-
-
-          def _digest(value):
-              return hashlib.sha256(_serialize(value)).hexdigest()[:32]
-
-
-          def _identity(item):
-              if isinstance(item, dict):
-                  if type(item.get("id")) is int:
-                      return item["id"]
-                  if isinstance(item.get("path"), str):
-                      return "p" + hashlib.sha256(item["path"].encode()).hexdigest().upper()
-                  if all(isinstance(item.get(x), str) and 0 < len(item[x]) <= 255 for x in ("type", "name")):
-                      return "t" + _serialize([item["type"], item["name"]]).decode()
-                  if isinstance(item.get("name"), str):
-                      return "n" + _digest([item.get("type"), item["name"]])
-              return None
-
-
-          def _shape(item, compact=False):
-              # Preset entities dominate the stock data. Only individually edited
-              # entities need a detailed shape; identical entities use one digest.
-              if isinstance(item, dict):
-                  return {k: _shape(v, compact and k == "entities") for k, v in item.items()}
-              if isinstance(item, list):
-                  result = []
-                  for child in item:
-                      key = _identity(child)
-                      if isinstance(key, str) and key.startswith("p") and len(child) == 1:
-                          child_shape = None  # key is the digest of the only property
-                      elif compact:
-                          child_shape = _digest(child)
-                      else:
-                          child_shape = _shape(child)
-                      result.append([key, child_shape])
-                  return result
-              return _digest(item)
-
-
-          def _delta(shape, incoming, operations, path, expand=None):
-              if isinstance(shape, dict) and isinstance(incoming, dict):
-                  for name, value in incoming.items():
-                      if name in shape:
-                          _delta(shape[name], value, operations, path + [name], expand)
-                      else:
-                          operations["add"].append(path + [name])
-                  for name in sorted(shape.keys() - incoming.keys()):
-                      operations["remove"].append(path + [name])
-              elif isinstance(shape, list) and isinstance(incoming, list):
-                  positions = defaultdict(deque)
-                  for i, (key, _) in enumerate(shape):
-                      positions[key].append(i)
-                  counts = Counter(k for k, _ in shape)
-                  if len(shape) != len(incoming) and (None in counts or any(_identity(x) is None for x in incoming)):
-                      # An ordered tuple with a changed length is a single value.
-                      operations["set"].append(path)
-                      return
-                  for index, child in enumerate(incoming):
-                      key = _identity(child)
-                      if not positions[key]:
-                          operations["add"].append(path + [index])
-                          continue
-                      original_index = positions[key].popleft()
-                      row = shape[original_index]
-                      if row[1] is None:
-                          for name in sorted(child.keys() - {"path"}):
-                              operations["add"].append(path + [index, name])
-                          continue
-                      if (expand and path == ["entities"] and isinstance(row[1], str) and
-                              row[1] != _digest(child)):
-                          row[1] = _shape(expand()["entities"][original_index])
-                      _delta(row[1], child, operations, path + [index], expand)
-                  for key, left in positions.items():
-                      if not left or counts[key] != 1:
-                          continue
-                      if type(key) is int:
-                          selector = {"id": key}
-                      elif isinstance(key, str) and key.startswith("p"):
-                          selector = {"pathHash": key[1:]}
-                      elif isinstance(key, str) and key.startswith("t"):
-                          kind, name = json.loads(key[1:])
-                          selector = {"type": kind, "name": name}
-                      else:
-                          continue  # an ambiguous removal cannot be safely replayed
-                      operations["remove"].append(path + [selector])
-              elif not isinstance(shape, str) or shape != _digest(incoming):
-                  operations["set"].append(path)
-
-
-          def _read_hints(file, limit):
-              if file.stat().st_size > limit:
-                  raise ValueError("Oversized " + file.name)
-              with gzip.open(file, "rb") as stream:
-                  data = stream.read(4 * limit + 1)
-              if len(data) > 4 * limit:
-                  raise ValueError("Oversized uncompressed " + file.name)
-              content = json.loads(data)
-              if content["schema"] != 1 or not isinstance(content["files"], dict):
-                  raise ValueError("Unrecognized " + file.name)
-              return content["files"]
-
-
-          def _write_hints(file, entries, limit):
-              data = _serialize({"schema": 1, "files": entries})
-              if len(data) > 4 * limit:
-                  raise ValueError("Oversized uncompressed " + file.name)
-              packed = gzip.compress(data, compresslevel=6, mtime=0)
-              if len(packed) > limit:
-                  raise ValueError("Oversized " + file.name)
-              if file.is_file() and _read_hints(file, limit) == entries:
-                  return
-              file.parent.mkdir(parents=True, exist_ok=True)
-              with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as tmp:
-                  tmp.write(packed)
-              os.replace(tmp.name, file)
-
-
-          class JsonPatches:
-              def __init__(self, directory, stock=None):
-                  self.base_file = directory / "json-baseline.json.gz"
-                  self.patch_file = directory / "json-patches.json.gz"
-                  self.stock = stock
-                  self.shapes = {}
-                  self.entries = {}
-                  self.failures = 0
-
-              @classmethod
-              def load(cls, directory, force):
-                  patches = cls(directory)
-                  if not patches.base_file.is_file():
-                      return None  # also support the original catalog-only invocation
-                  patches.shapes = _read_hints(patches.base_file, BASELINE_LIMIT)
-                  if not force and patches.patch_file.is_file():
-                      patches.entries = _read_hints(patches.patch_file, PATCH_LIMIT)
-                  return patches
-
-              @staticmethod
-              def wanted(key):
-                  return (key.startswith("data/") and key.endswith(".json") and
-                          key.rpartition("/")[0] not in ("data/local/lng/strings", "data/local/lng/strings-legacy"))
-
-              def covers(self, files):
-                  # A pre-existing v1 catalog can contain newer releases than the
-                  # developer's seed. Rebuild only archives missing a required digest.
-                  return all(digest in self.entries or not self.wanted(path.lower())
-                             for path, digest in files.items())
-
-              def index(self, key, digest, raw):
-                  if digest in self.entries:
-                      return
-                  result = {"set": [], "add": [], "remove": []}
-                  try:
-                      if raw is None:
-                          raise ValueError("Oversized JSON")
-                      original = None
-
-                      def stock_json():
-                          nonlocal original
-                          if original is None:
-                              original = _parse_jsonc(self.stock(key))
-                          return original
-
-                      # Keys come exclusively from path_parts() validated archive names.
-                      if self.stock and key not in self.shapes:
-                          data = self.stock(key)
-                          if data is not None:
-                              original = _parse_jsonc(data)
-                              self.shapes[key] = _shape(original, key.startswith("data/hd/env/preset/"))
-                          else:
-                              self.shapes[key] = None
-                      if self.shapes.get(key) is not None:
-                          _delta(self.shapes[key], _parse_jsonc(raw), result, [], stock_json if self.stock else None)
-                      else:
-                          result["add"].append([])  # known file with no indexed game baseline
-                      # Match the installer's limits. A pathological file must not make
-                      # the complete shared catalog unusable.
-                      if sum(map(len, result.values())) > 50_000:
-                          raise ValueError("Too many edits")
-                      for paths in result.values():
-                          for path in paths:
-                              if len(path) > 64 or any(
-                                  isinstance(k, str) and len(k.encode("utf-16-le")) > 2048 or
-                                  type(k) is int and not 0 <= k <= 500_000 or
-                                  isinstance(k, dict) and len(_serialize(k)) > 256 for k in path
-                              ):
-                                  raise ValueError("Unrepresentable path")
-                      self.entries[digest] = result
-                  except (ValueError, KeyError, TypeError, IndexError, RecursionError, OverflowError) as ex:
-                      self.failures += 1
-                      # Explicit full-tree fallback also keeps scheduled CI from
-                      # re-downloading a malformed or oversized package every day.
-                      self.entries[digest] = {"set": [], "add": [[]], "remove": []}
-                      print("No JSON hint for", key, type(ex).__name__, flush=True)
-
-              def save(self):
-                  if self.stock:
-                      _write_hints(self.base_file, self.shapes, BASELINE_LIMIT)
-                  _write_hints(self.patch_file, self.entries, PATCH_LIMIT)
-                  print("JSON hints:", len(self.entries), "stock files:", sum(v is not None for v in self.shapes.values()),
-                        "skipped:", self.failures, flush=True)
-
 
           REPO = "Balance1006/D2PathMaster"
           NAME = re.compile(
-              r"D2[ ._-]*Path[ ._-]*Master[ ._-]*v?(\d{1,9}\.\d{1,9}\.\d{1,9})"
-              r"(?:[ ._-]*\(?(?:revision|rev|r)[ ._-]*(\d{1,18})\)?)?\.(7z|zip)", re.I | re.ASCII)
+              r"D2[ ._-]*Path[ ._-]*Master[ ._-]*(?:(?P<edition>lite|arrow|standard|decal|full)[ ._-]+)?"
+              r"v?(?P<version>\d{1,9}\.\d{1,9}\.\d{1,9})"
+              r"(?:[ ._-]*\(?(?:revision|rev|r)[ ._-]*(?P<revision>\d{1,18})\)?)?\.(7z|zip)", re.I | re.ASCII)
+          EDITIONS = {"arrow": "Lite", "lite": "Lite", "decal": "Standard", "standard": "Standard", "full": "Full"}
+          EDITION_LINE = re.compile(r"\s*//\s*Edition\s*=\s*([a-z]+)\s*", re.I | re.ASCII)
           MARKER = "data/hd/shaders/d2pathmaster.txt"
           RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])", re.I)
           MIB = 1 << 20
@@ -323,6 +83,16 @@ jobs:
           def require(condition, reason):
               if not condition:
                   raise ValueError(reason)
+
+
+          def edition_for(match):
+              """Keep schema 1. Filename + exact marker bytes carry the installer's identity."""
+              if match["edition"]:
+                  return EDITIONS[match["edition"].lower()] if match["revision"] else None
+              version = tuple(map(int, match["version"].split(".")))
+              if version < (2, 3, 0):
+                  return "Lite"
+              return {(2, 3, 0): "Full", (2, 3, 1): "Standard"}.get(version)
 
 
           class Redirects(HTTPRedirectHandler):
@@ -370,7 +140,13 @@ jobs:
                           not set(tag.split("/")).intersection({"", ".", ".."}), "Invalid tag")
                   for asset in release["assets"]:
                       name = asset["name"]
-                      if asset.get("state") != "uploaded" or len(name) > 210 or not NAME.fullmatch(name):
+                      if asset.get("state") != "uploaded" or len(name) > 210:
+                          continue
+                      match = NAME.fullmatch(name)
+                      if not match:
+                          continue
+                      if not edition_for(match):
+                          print("Skipping archive without an explicit edition or revision:", name, flush=True)
                           continue
                       u = urlsplit(asset["browser_download_url"])
                       require(u.scheme == "https" and u.netloc == "github.com" and not u.query and not u.fragment
@@ -388,11 +164,19 @@ jobs:
 
 
           def get_version(marker, name):
-              version, revision, _ = NAME.fullmatch(name).groups()
+              match = NAME.fullmatch(name)
+              require(match and edition_for(match), "Invalid archive name or missing edition/revision: " + name)
+              version, revision = match["version"], match["revision"]
               if marker is None:
                   require(not revision, "The archive specifies a revision but has no marker: " + name)
                   return "v" + version, None
               lines = [s for s in text(marker).splitlines() if s.strip()]
+              edition_lines = [i for i, s in enumerate(lines) if re.match(r"\s*(?://|#)?\s*Edition\b", s, re.I)]
+              if match["edition"] or edition_lines:
+                  require(edition_lines == [1], "Expected // Edition = Lite, Standard or Full on line 2: " + name)
+                  declared = EDITION_LINE.fullmatch(lines[1])
+                  require(declared and EDITIONS.get(declared[1].lower()) == edition_for(match),
+                          "Marker edition does not match " + name)
               header = lines[0] if lines else ""
               tokens = list(re.finditer(r"(?<![a-z0-9.])v?([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})"
                                         r"(?:\.([0-9]+))?(?![0-9.+])", header, re.I))
@@ -410,6 +194,7 @@ jobs:
                   require(len(labels) == 1 and not digits and m, "Invalid revision")
                   digits = m[1]
               rev = int(digits) if digits else None
+              require(not edition_lines or rev is not None, "Missing marker revision: " + name)
               require((rev is None or rev < 2**64) and (not revision or int(revision) == rev), "Revision mismatch")
               return "v" + version, rev
 
@@ -517,7 +302,7 @@ jobs:
                   api("read_free", c.c_int, ptr)(reader)
 
 
-          def build(asset, archives, patches=None):
+          def build(asset, archives):
               name, size, asset_id = asset["name"], asset["size"], asset["id"]
               if archives:
                   path = archives / (str(asset_id) + Path(name).suffix.lower())
@@ -527,7 +312,7 @@ jobs:
                   data, _ = fetch(asset["browser_download_url"], size)
               sha = hashlib.sha256(data).hexdigest()
               require(len(data) == size and sha == asset["digest"][7:].lower(), "Size or SHA-256 mismatch for " + name)
-              marker, files = inspect_archive(data, patches)
+              marker, files = inspect_archive(data)
               version, revision = get_version(marker, name)
               return dict(id=asset_id, name=name, size=size, sha256=sha.upper(), version=version, revision=revision,
                           marker=base64.b64encode(marker).decode("ascii") if marker is not None else None, files=files)
@@ -541,12 +326,11 @@ jobs:
               cli.add_argument("--force", action="store_true", help="Rebuild unchanged entries too")
               args = cli.parse_args()
               out = args.output
-              patches = JsonPatches.load(out.parent, args.force)
               releases = json.loads(args.releases.read_text("utf-8-sig")) if args.releases else all_releases()
               assets = {a["id"]: a for a in mod_assets(releases)}
               require(0 < len(assets) <= 2048, "Missing or excessive public mod archives")
               previous = {}
-              if not args.force and out.is_file() and (patches is None or patches.entries):
+              if not args.force and out.is_file():
                   require(out.stat().st_size <= 8*MIB, "Invalid saved catalog size")
                   with gzip.open(out, "rb") as stream:
                       source = stream.read(32*MIB + 1)
@@ -554,22 +338,28 @@ jobs:
                       saved = json.loads(source)
                   if saved.get("schema") == 1:
                       previous = {r["id"]: r for r in saved["releases"]}
-              rows = []
+              rows, identities = [], {}
               for number, asset in sorted(assets.items()):
                   old = previous.get(number)
                   if (old and old["name"] == asset["name"] and old["size"] == asset["size"] and
-                          old["sha256"] == asset["digest"][7:].upper() and
-                          (patches is None or patches.covers(old["files"]))):
+                          old["sha256"] == asset["digest"][7:].upper()):
                       row = old
+                      marker = base64.b64decode(old["marker"], validate=True) if old["marker"] is not None else None
+                      require(get_version(marker, old["name"]) == (old["version"], old["revision"]),
+                              "Mismatched cached version: " + old["name"])
                   else:
-                      row = build(asset, args.archives, patches)
-                  print("Reused" if row is old else "Indexed", row["name"], row["revision"], len(row["files"]), flush=True)
+                      row = build(asset, args.archives)
+                  edition = edition_for(NAME.fullmatch(row["name"]))
+                  identity = (edition, row["version"], row["revision"])
+                  # Reusing a version/revision for different files would make later removal ambiguous.
+                  require(identities.setdefault(identity, row["files"]) == row["files"],
+                          "Conflicting assets for the same edition, version and revision: " + row["name"])
+                  print("Reused" if row is old else "Indexed", edition, row["name"], row["revision"],
+                        len(row["files"]), flush=True)
                   rows.append(row)
               payload = json.dumps({"schema": 1, "releases": rows}, ensure_ascii=False, sort_keys=True,
                                    separators=(",", ":")).encode()
               require(len(payload) <= 32*MIB and sum(len(r["files"]) for r in rows) <= 200000, "Catalog too large")
-              if patches is not None:
-                  patches.save()
               if previous and json.loads(payload) == saved:
                   return
               compressed = gzip.compress(payload, compresslevel=9, mtime=0)
@@ -592,9 +382,6 @@ jobs:
         shell: bash
         run: |
           git add -- comparisons/catalog.json.gz
-          if test -f comparisons/json-patches.json.gz; then
-            git add -- comparisons/json-patches.json.gz
-          fi
           if git diff --cached --quiet; then
             echo "Catalog is already current."
             exit 0
